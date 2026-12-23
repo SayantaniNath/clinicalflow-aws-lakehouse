@@ -1,117 +1,61 @@
-# DE Interview Prep — Spark · Delta Lake · Kafka · Python
+# ClinicalFlow: Healthcare Data Lakehouse on AWS
 
-Personal study repo for FAANG / Databricks Data Engineer interview preparation.  
-**Target:** Job-ready by Oct 1, 2026.  
-**Stack:** PySpark, Delta Lake, Kafka, Airflow, dbt, Snowflake, AWS, Python.
+**Independent project.** ClinicalFlow takes synthetic electronic health record (EHR) data from the Synthea generator and builds a governed lakehouse on AWS. It lands the source CSVs in an encrypted S3 bucket, de-identifies the patients table to the HIPAA Safe Harbor standard, sends malformed source rows to quarantine, and writes a validated Apache Iceberg silver table. EMR Serverless PySpark jobs then run a 30-day readmission analysis on top of it.
 
----
+All data is synthetic: 64,338 patients over 10 years, spread across 16 CSV files totaling 8.2 GB.
 
-## Repo Structure
+## Architecture
 
-```
-.
-├── finflow/                        # PySpark/Pandas learning sandbox (not a portfolio project)
-│   ├── ingestion/                  # Kafka producers — crypto prices, stock ticks
-│   ├── consumers/                  # Kafka consumer — raw event reader
-│   ├── cache/                      # Redis manager (TTL-based caching layer)
-│   ├── dbt/models/                 # dbt staging + mart models (Snowflake target)
-│   │   ├── staging/                # stg_crypto_prices, stg_stock_prices
-│   │   └── marts/                  # fact_price_movements, agg_daily_summary
-│   ├── airflow/dags/               # finflow_dag.py — Airflow orchestration skeleton
-│   ├── data/raw/                   # Sample JSONL data (crypto, merchants)
-│   ├── practice_01–04.py           # PySpark core API exercises
-│   ├── practice_pandas_*.py        # Pandas DE exercises (lessons 1–6)
-│   ├── practice_pyspark_lesson*.py # PySpark DataFrame API (lessons 1–3)
-│   ├── practice_spark_salting.py   # Skew detection + salting (join + groupBy)
-│   └── requirements.txt            # kafka-python, pyspark, dbt-snowflake, airflow, redis, boto3
-│
-├── interview_prep/
-│   ├── Spark_Architecture_Walkthrough.html   # Driver/Executor/DAG/Catalyst/Tungsten/AQE
-│   ├── Spark_UI_Walkthrough.html             # Spark UI: stages, tasks, shuffle read/write
-│   ├── Spark_Data_Ingestion_Guide.html       # Auto Loader, COPY INTO, Structured Streaming
-│   ├── Spark_Master_Checklist.html           # Quick-reference: internals, joins, caching, skew
-│   ├── PySpark_QA_Log.html                   # Running Q&A log — concepts + answers
-│   ├── python_de_foundations.py              # Python DE exercises: generators, chunked I/O, memory
-│   ├── neetcode_practice.py                  # NeetCode 150 — Arrays & Hashing, Two Pointers, etc.
-│   ├── python_log.md                         # NeetCode session log
-│   └── sd_qa_log.md                          # System design Q&A log
-│
-├── LEARNING_PATH.md                # Full Phase 1 plan with status per topic
-├── Learning_Plan_Full.html         # HTML version of the same plan
-├── Databricks_DEA_Learning_Resources.html    # DEA cert resource map (books, YouTube, docs)
-├── HIPAA_for_Data_Engineers_Healthmap_Prep.html  # HIPAA Safe Harbor + GDPR for DE roles
-├── SQL_Advanced_Window_Functions_Guide.html  # Window functions, CTEs, dedup, SCD patterns
-├── Project_Databricks_Lakehouse_Blueprint.html   # Medallion + DLT + Unity Catalog design doc
-├── Project_Fraud_Detection_Blueprint.html    # Kafka → Structured Streaming → MLflow → Delta
-├── Project_FinFlow_Prep.html                 # FinFlow pipeline design notes
-├── Project_AI_Job_Agent_Prep.html            # AI job agent architecture notes
-└── Project_Interview_Prep.html               # Interview round breakdown + per-company notes
+```mermaid
+flowchart TD
+    src["Synthea synthetic EHR<br/>16 CSVs, 8.2 GB, 64,338 patients"] --> raw["S3 raw/<br/>SSE-KMS encrypted, versioned"]
+    raw --> crawler["Glue Crawler<br/>clinicalflow_raw catalog"]
+    crawler --> glue["Glue ETL job<br/>resolveChoice, quarantine split,<br/>HIPAA Safe Harbor de-identification"]
+    glue -->|"malformed rows + reason + timestamp"| quar["S3 quarantine/patients/<br/>Parquet, append-only audit trail"]
+    glue -->|"clean, de-identified rows"| silver["S3 silver/patients/<br/>Iceberg v2 in Glue Catalog"]
+    silver --> val["Validation<br/>Great Expectations: 17 checks<br/>Glue Data Quality DQDL: 8 rules"]
+    silver --> athena["Athena views<br/>Lake Formation column-level access"]
+    raw --> emr["EMR Serverless PySpark<br/>30-day readmissions,<br/>z-score anomaly detection"]
+    emr --> agg["S3 gold/<br/>readmission summary and anomalies, Parquet"]
 ```
 
----
+Across all layers, a KMS customer-managed key encrypts the data at rest, and CloudTrail logs S3 data events for audit.
 
-## What Each Folder Contains
+## How it works
 
-### `finflow/`
-PySpark and Pandas exercises built around a synthetic financial events pipeline (crypto + stock ticks). Used to practice:
-- Spark DataFrame API: `select`, `filter`, `join`, `groupBy`, `agg`, `withColumn`
-- Skew detection via `spark_partition_id()` and salting (join salting + two-pass groupBy)
-- Kafka event ingestion (producer/consumer pattern with `kafka-python`)
-- Pandas DE patterns: `read_csv(chunksize=)`, `dtype` downcasting, `groupby/agg/merge`
-- dbt models on Snowflake: staging → marts, incremental materialization
-- Airflow DAG skeleton for pipeline orchestration
+- **Raw:** 16 Synthea CSVs are uploaded to S3 with default SSE-KMS encryption, public access blocked and versioning on. A Glue Crawler catalogs them in `clinicalflow_raw`.
+- **Quarantine:** Three rows in `patients.csv` had two records merged onto one line. The Glue job detects these rows from their overflow columns and appends them to `quarantine/patients/` with a reason and a timestamp. Appending keeps a cumulative audit trail.
+- **De-identification:** Clean rows lose 12 direct identifiers (names, maiden name, SSN, passport, driver's license, prefix, suffix, street address and coordinates). The patient ID is replaced with a random UUID, ZIP codes are cut to 3 digits, birthdate becomes a 5-year `birth_year_bucket`, and deathdate is dropped. The result is 15 columns.
+- **Silver:** The de-identified patients are written as an Iceberg v2 table (`clinicalflow_silver.patients`) with 64,335 rows. 64,338 source patients minus the 3 quarantined rows gives exactly that.
+- **Analytics:** EMR Serverless PySpark jobs flag 30-day readmissions with a window function and aggregate them by demographic group. A second job flags groups whose readmission rate has a z-score beyond 2.0. These outputs are written as Parquet under `gold/`.
+- **Serving:** `athena/gold_views.sql` defines two Athena views over silver. One exposes demographics and the other financial columns, with access meant to be controlled by Lake Formation column-level grants.
+- **Consent:** A Glue job builds `dim_patient_consent`, an Iceberg table that holds consent and simulated erasure-request flags.
 
-> **Note:** This is a learning sandbox, not a portfolio project. The production-grade portfolio projects (AWS ClinicalFlow Healthcare Lakehouse, Fraud Detection Pipeline, CDC Pipeline, Databricks Lakehouse + AI Monitor) live in separate repos.
+## Tech stack
 
-### `interview_prep/`
-Reference documents and practice files keyed to Databricks/FAANG DE interview rounds:
-
-| File | Covers |
+| Area | Services and tools |
 |---|---|
-| `Spark_Architecture_Walkthrough.html` | Driver/Executor model, partitions, DAG, Catalyst 4-phase optimizer, Tungsten off-heap + WSCG, AQE (coalescing, dynamic join switching, skew join), shuffle mechanics, repartition vs coalesce, caching storage levels |
-| `Spark_UI_Walkthrough.html` | Reading stage timelines, task distribution, shuffle read/write metrics, skew detection (min/median/max task sizes), BHJ vs SMJ in physical plan |
-| `Spark_Data_Ingestion_Guide.html` | Auto Loader (directory listing vs file notification), COPY INTO, Structured Streaming micro-batch model |
-| `Spark_Master_Checklist.html` | Quick-reference: join strategies (BHJ/SMJ/SHJ thresholds), caching gotchas, salting formula, AQE flags |
-| `PySpark_QA_Log.html` | Accumulated Q&A from Spark sessions — interview-style Qs + verified answers |
-| `python_de_foundations.py` | Generator functions, `yield` vs `return`, generator expressions, chunked file reader with `itertools.islice`, memory-efficient patterns |
-| `neetcode_practice.py` | Arrays & Hashing pattern (Two Sum, Group Anagrams, Top K Frequent, etc.) |
-| `sd_qa_log.md` | System design questions + answers (Prepaid Credits / billing ledger, Design LeetCode submission pipeline) |
+| Storage | Amazon S3, Apache Iceberg v2, Parquet |
+| Processing | AWS Glue ETL (PySpark), EMR Serverless (PySpark, Spark SQL) |
+| Catalog and query | AWS Glue Data Catalog and Crawler, Amazon Athena |
+| Data quality | Great Expectations, AWS Glue Data Quality (DQDL) |
+| Security and governance | AWS KMS (customer-managed key), AWS CloudTrail, AWS Lake Formation, IAM |
 
----
+## Data quality and validation
 
-## Learning Plan Status
+The silver patients table is checked in two ways:
 
-See [`LEARNING_PATH.md`](LEARNING_PATH.md) for the full phase-by-phase plan with ✅/🟡/⏳ status per topic.
+- **Great Expectations audit (17 checks, 17/17 passed in the committed reports):** 11 checks confirm that PHI columns are absent, plus ZIP has at most 3 characters, `birth_year_bucket` is not null and is divisible by 5, `id` is not null and matches the UUID format, and the row count is above 0. The reports are in `AWS_Hands_On/validation/reports/`.
+- **Glue Data Quality DQDL ruleset (8 rules):** row count above 0, `id` and `birth_year_bucket` complete, exactly 15 columns (so a PHI column that comes back is caught), ZIP matches 1 to 3 digits, gender is M or F, race is over 99% complete, and `id` matches the UUID pattern.
 
-**Phase 1 pillars (Jun–Oct 2026):**
-1. SQL + Python Coding (CodeSignal / Algorithm rounds)
-2. Spark + Databricks depth — Architecture ✅ · Internals ✅ · Delta Lake ✅ · Structured Streaming 🟡 · DLT · Unity Catalog · Auto Loader · MLflow
-3. Concurrency round (Databricks-specific — threading primitives, thread-safe data structures)
-4. DE Core — Kafka · Airflow · Snowflake · dbt
-5. System Design — DDIA reading + case studies + out-loud mocks
-6. Certifications — AWS CCP (Jul 2026) · Databricks DEA (Aug 2026) · SnowPro Core (Sep 2026)
-7. Projects — AWS ClinicalFlow ✅ Phase 1 · Fraud Detection · CDC Pipeline · Databricks Lakehouse + AI Monitor
-8. Behavioral stories (Aug 2026)
+## Repository map
 
----
+| Path | Contents |
+|---|---|
+| `AWS_Hands_On/` | ClinicalFlow code: `setup/` (KMS, S3, CloudTrail, IAM, Lake Formation), `glue_jobs/`, `emr_jobs/`, `athena/`, `validation/`, `audit/`, `profiling/` |
+| `AWS_Hands_On/README.md` | Detailed build notes, design decisions and a debugging log |
+| `P7_Projects/P7_ClinicalFlow_Full_Walkthrough.html` | ClinicalFlow architecture walkthrough and design trade-offs |
 
-## Key Technical Concepts Covered
+## Other folders
 
-**Spark internals:** Catalyst optimizer (Analysis → Logical Opt → Physical Planning → Codegen), Tungsten whole-stage code generation, AQE partition coalescing + dynamic join switching + skew join, shuffle map/reduce mechanics, broadcast join auto-threshold (10MB default, 50MB config), salting for skewed joins and groupBy aggregations, Photon vectorized C++ execution engine.
-
-**Delta Lake:** `_delta_log` JSON commit files + Parquet checkpoints at every 10th commit, ACID via optimistic concurrency control, time travel via log replay, schema enforcement vs `mergeSchema`, OPTIMIZE + Z-ORDER + liquid clustering, VACUUM retention horizon, MERGE INTO isolation level + write amplification, Change Data Feed (pre/post-image), small files problem, dynamic file pruning + min/max column statistics.
-
-**Python DE:** Generator functions and expressions, lazy pipelines with `itertools.islice`, chunked I/O patterns, memory-efficient Pandas (`chunksize`, `dtype` downcasting, `memory_usage()`).
-
----
-
-## Environment
-
-```bash
-# Python virtualenv (Python 3.14.4)
-source ~/myenv/bin/activate
-
-# Run a practice file
-python finflow/practice_spark_salting.py
-python interview_prep/python_de_foundations.py
-```
+The other files in `P7_Projects/` and the remaining folders (`P1_SQL_Python/`, `P2_Spark_Databricks/`, `P2J_Data_Modeling/`, `P4_DE_Core/`, `P5_System_Design/`, `P6_Certifications/`, `P8_Behavioral/`, `P9_Meta_DS_Product_Analytics/`, `Meta/`, `interview_prep/`, `finflow/`) and the learning-plan files at the root hold personal Spark, Delta Lake, Kafka and related learning exercises and notes.
